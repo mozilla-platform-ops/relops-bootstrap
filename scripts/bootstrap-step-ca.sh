@@ -150,12 +150,6 @@ declare -A SCEP_ROLES=(
   # fetch + inject the VM's vault (see Bug 2049579 remediation).
   ["scep-gecko-t-osx-1500-m-vms"]="gecko_t_osx_1500_m_vms"
   ["scep-gecko-t-osx-1500-m-vms-staging"]="gecko_t_osx_1500_m_vms_staging"
-  # macOS Apple Silicon build (arm64). L3 (gecko_3_b / enterprise_3_b) are release-trusted;
-  # per-role SCEP challenges are recommended before those pools carry live secrets (see below).
-  ["scep-gecko-1-b-osx-arm64"]="gecko_1_b_osx_arm64"
-  ["scep-gecko-3-b-osx-arm64"]="gecko_3_b_osx_arm64"
-  ["scep-enterprise-1-b-osx-arm64"]="enterprise_1_b_osx_arm64"
-  ["scep-enterprise-3-b-osx-arm64"]="enterprise_3_b_osx_arm64"
   # Linux
   ["scep-gecko-t-linux-talos"]="gecko_t_linux_talos"
   ["scep-gecko-t-linux-2204-talos"]="gecko_t_linux_2204_talos"
