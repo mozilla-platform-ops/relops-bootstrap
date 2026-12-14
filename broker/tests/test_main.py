@@ -126,3 +126,66 @@ def test_rate_limit_returns_429(client, root_ca, auth_settings):
     r = client.get("/secret/gecko_t_osx_1500_m4", headers=headers)
     assert r.status_code == 429
     assert r.headers.get("Retry-After") == "60"
+
+
+# --- One identity per cert, issued by step-ca -------------------------------------------
+
+
+def test_fixture_matches_live_scep_extension():
+    # Byte-for-byte the provisioner extension on a live scep-no-sip cert (2026-12-14).
+    from .conftest import provisioner_ext
+
+    assert provisioner_ext(10, "scep-no-sip") == b"0\x12\x02\x01\n\x04\x0bscep-no-sip\x04\x00"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "spiffe://relops.mozilla/host/x/role/gecko_t_osx_1500_m_vms",
+        "SPIFFE://RELOPS.MOZILLA/host/x/role/gecko_t_osx_1500_m_vms",
+        "spiffe://relops.mozilla/host/x%2Frole%2Fgecko_t_osx_1500_m_vms",
+        "spiffe://relops.mozilla/not-a-host-path",
+        "spiffe://relops.mozilla/host/macmini-m4-81/role/gecko_t_osx_1500_m4",
+    ],
+)
+def test_second_identity_uri_is_refused(client, root_ca, extra):
+    leaf = make_leaf_cert(root_ca, "macmini-m4-81", "gecko_t_osx_1500_m4", extra_uris=(extra,))
+    for role in ("gecko_t_osx_1500_m4", "gecko_t_osx_1500_m_vms"):
+        r = client.get(f"/secret/{role}", headers=mtls_headers(leaf))
+        assert r.status_code == 401, (extra, role)
+
+
+def test_other_trust_domain_uri_is_ignored(client, root_ca):
+    leaf = make_leaf_cert(
+        root_ca,
+        "macmini-m4-81",
+        "gecko_t_osx_1500_m4",
+        extra_uris=("spiffe://example.org/host/x/role/y", "https://example.com/z"),
+    )
+    r = client.get("/secret/gecko_t_osx_1500_m4", headers=mtls_headers(leaf))
+    assert r.status_code == 200
+
+
+def test_missing_provisioner_extension_401(client, root_ca):
+    leaf = make_leaf_cert(root_ca, "macmini-m4-81", "gecko_t_osx_1500_m4", provisioner=None)
+    r = client.get("/secret/gecko_t_osx_1500_m4", headers=mtls_headers(leaf))
+    assert r.status_code == 401
+
+
+def test_unexpected_provisioner_type_401(client, root_ca):
+    leaf = make_leaf_cert(
+        root_ca, "macmini-m4-81", "gecko_t_osx_1500_m4", provisioner=(6, "acme")
+    )
+    r = client.get("/secret/gecko_t_osx_1500_m4", headers=mtls_headers(leaf))
+    assert r.status_code == 401
+
+
+def test_jwk_tart_cert_accepted(client, root_ca):
+    leaf = make_leaf_cert(
+        root_ca,
+        "macmini-m4-250",
+        "gecko_t_osx_1500_m_vms",
+        provisioner=(1, "jwk-tart-gecko-t-osx-1500-m-vms"),
+    )
+    r = client.get("/secret/gecko_t_osx_1500_m_vms", headers=mtls_headers(leaf))
+    assert r.status_code == 200

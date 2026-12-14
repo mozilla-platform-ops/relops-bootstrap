@@ -19,6 +19,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
+STEP_PROVISIONER_OID = x509.ObjectIdentifier("1.3.6.1.4.1.37476.9000.64.1")
+
 
 @dataclass
 class TestKeyAndCert:
@@ -60,13 +62,19 @@ def make_leaf_cert(
     role: str,
     *,
     trust_domain: str = "relops.mozilla",
+    extra_uris: tuple[str, ...] = (),
+    provisioner: tuple[int, str] | None = (10, "scep-no-sip"),
 ) -> TestKeyAndCert:
-    """Build a leaf cert with the SPIFFE URI the broker extracts from the SAN."""
+    """Build a leaf cert with the SPIFFE URI the broker extracts from the SAN.
+
+    extra_uris are emitted BEFORE the SPIFFE ID, the way step-ca's SCEP template emits
+    CSR-supplied SANs. provisioner=None leaves out step-ca's provisioner extension.
+    """
     leaf_key = ec.generate_private_key(ec.SECP256R1())
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, hostname)])
     spiffe = f"spiffe://{trust_domain}/host/{hostname}/role/{role}"
 
-    cert = (
+    builder = (
         x509.CertificateBuilder()
         .subject_name(subject)
         .issuer_name(root.cert.subject)
@@ -75,12 +83,25 @@ def make_leaf_cert(
         .not_valid_before(datetime.now(UTC) - timedelta(minutes=1))
         .not_valid_after(datetime.now(UTC) + timedelta(hours=24))
         .add_extension(
-            x509.SubjectAlternativeName([x509.UniformResourceIdentifier(spiffe)]),
+            x509.SubjectAlternativeName(
+                [x509.UniformResourceIdentifier(u) for u in (*extra_uris, spiffe)]
+            ),
             critical=False,
         )
-        .sign(root.key, hashes.SHA256())
     )
-    return TestKeyAndCert(leaf_key, cert)
+    if provisioner is not None:
+        builder = builder.add_extension(
+            x509.UnrecognizedExtension(STEP_PROVISIONER_OID, provisioner_ext(*provisioner)),
+            critical=False,
+        )
+    return TestKeyAndCert(leaf_key, builder.sign(root.key, hashes.SHA256()))
+
+
+def provisioner_ext(typ: int, name: str) -> bytes:
+    """DER of step-ca's provisioner extension: SEQUENCE { INTEGER, OCTET STRING x2 }."""
+    raw = name.encode()
+    body = b"\x02\x01" + bytes([typ]) + b"\x04" + bytes([len(raw)]) + raw + b"\x04\x00"
+    return b"\x30" + bytes([len(body)]) + body
 
 
 def mtls_headers(leaf: TestKeyAndCert, **overrides) -> dict:

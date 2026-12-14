@@ -109,6 +109,7 @@ async def get_secret(
         role=role,
         hostname=identity.hostname,
         cert_serial=identity.cert_serial,
+        provisioner=identity.provisioner,
         bytes=len(content),
     )
 
