@@ -105,3 +105,21 @@ variable "provisioner_dry_run" {
   type        = bool
   default     = true
 }
+
+variable "step_ca_snapshot_retention_days" {
+  description = "How long daily snapshots of the step-ca-state disk are kept."
+  type        = number
+  default     = 30
+}
+
+variable "vault_audit_retention_days" {
+  description = "Retention for the vault-delivery-audit log bucket (the _Default bucket keeps 30 days)."
+  type        = number
+  default     = 400
+}
+
+variable "alert_notification_channels" {
+  description = "Cloud Monitoring notification channel IDs (projects/<p>/notificationChannels/<id>) for the vault delivery alerts. Empty = incidents open in the console but nobody is notified."
+  type        = list(string)
+  default     = []
+}
