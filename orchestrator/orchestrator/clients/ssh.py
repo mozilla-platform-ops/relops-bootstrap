@@ -260,12 +260,54 @@ def install_admin_key(hostname: str) -> None:
     password_login(hostname, cmd)
 
 
+_passwordless_sudo_cache: dict[str, bool] = {}
+
+
+def _passwordless_sudo(hostname: str) -> bool:
+    """Does admin have NOPASSWD sudo on hostname? Cached per host for the process.
+
+    Only a definite "a password is required" counts as no: anything else (transport failure,
+    an unexpected answer) keeps the plain `sudo` path, so the real error surfaces from the
+    command itself rather than from this probe.
+    """
+    if hostname in _passwordless_sudo_cache:
+        return _passwordless_sudo_cache[hostname]
+    cp = run(hostname, "sudo -n true", check=False)
+    rc = getattr(cp, "returncode", 0)
+    stderr = getattr(cp, "stderr", b"")
+    needs_pw = rc == 1 and isinstance(stderr, bytes) and b"a password is required" in stderr
+    if rc in (0, 1):
+        _passwordless_sudo_cache[hostname] = not needs_pw
+    return not needs_pw
+
+
+def sudo(hostname: str, command: str, *, check: bool = True, timeout: int | None = None):
+    """Run `command` as root on hostname, with or without passwordless sudo.
+
+    The Mozilla Sudoers pkg edits /etc/sudoers in place, so a macOS update restores the stock
+    file and drops admin's NOPASSWD rule, while the pkg receipt stops MDM reinstalling it
+    (m4-290/291 after 15.2→15.3, 2026-12-16). Without NOPASSWD, `sudo -n` fails and every
+    root read in the fresh-host path looked like a missing token or BST. Fall back to
+    `sudo -S` with the admin password on stdin, never in argv. With NOPASSWD the command is
+    sent exactly as before.
+    """
+    if _passwordless_sudo(hostname):
+        return run(hostname, f"sudo {command}", check=check, timeout=timeout)
+    return run(
+        hostname,
+        f"sudo -S -p '' /bin/sh -c {shlex.quote(command)}",
+        stdin=(ssh_admin_password() + "\n").encode(),
+        check=check,
+        timeout=timeout,
+    )
+
+
 def secure_token_status(hostname: str) -> str:
     """Return the admin SecureToken status word (e.g. 'ENABLED'/'DISABLED'), '' if unreachable."""
     user = get_settings().ssh_admin_user
-    cp = run(
+    cp = sudo(
         hostname,
-        f"sudo sysadminctl -secureTokenStatus {user} 2>&1 | sed 's/.*Secure token is //'",
+        f"sysadminctl -secureTokenStatus {user} 2>&1 | sed 's/.*Secure token is //'",
         check=False,
     )
     return cp.stdout.decode(errors="replace").strip()
