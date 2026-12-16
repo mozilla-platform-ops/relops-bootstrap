@@ -105,6 +105,10 @@ class Settings(BaseSettings):
     # groups are separately blocked in clients.simplemdm.PROTECTED_GROUP_IDS, which this cannot
     # override.
     bootstrap_group_id: int = Field(default=2417981)
+    # Bootstrap groups for roles other than the tester one, e.g. {"gecko_1_b_osx_arm64": 1234567}.
+    # Set as JSON in REPROVISION_BOOTSTRAP_GROUP_IDS_BY_ROLE. No defaults on purpose: a role
+    # without an entry is refused rather than sent to the tester group.
+    bootstrap_group_ids_by_role: dict[str, int] = Field(default_factory=dict)
 
     # The group `group-parity` measures against: a live production group whose devices are known
     # to work. Read-only here — PROTECTED_GROUP_IDS blocks WRITES to 2017918, and reading it is
