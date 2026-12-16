@@ -32,6 +32,7 @@ def test_mint_is_idempotent_when_already_enabled():
     with (
         patch("orchestrator.workflow.ssh.forget_host_key"),
         patch("orchestrator.workflow.ssh.wait_for_sshd"),
+        patch("orchestrator.workflow.ssh.key_auth_works", return_value=True),
         patch(
             "orchestrator.workflow.ssh.secure_token_status",
             return_value="ENABLED for user admin",
@@ -48,6 +49,7 @@ def test_mint_logs_in_then_verifies_enabled():
     with (
         patch("orchestrator.workflow.ssh.forget_host_key"),
         patch("orchestrator.workflow.ssh.wait_for_sshd"),
+        patch("orchestrator.workflow.ssh.key_auth_works", return_value=True),
         patch(
             "orchestrator.workflow.ssh.secure_token_status",
             side_effect=lambda *_: next(statuses),
@@ -63,6 +65,7 @@ def test_mint_raises_if_token_never_enables():
     with (
         patch("orchestrator.workflow.ssh.forget_host_key"),
         patch("orchestrator.workflow.ssh.wait_for_sshd"),
+        patch("orchestrator.workflow.ssh.key_auth_works", return_value=True),
         patch(
             "orchestrator.workflow.ssh.secure_token_status",
             return_value="DISABLED for user admin",
@@ -71,6 +74,46 @@ def test_mint_raises_if_token_never_enables():
         patch("orchestrator.workflow.time.sleep"),
     ):  # don't wait through the retries
         with pytest.raises(RuntimeError):
+            workflow.step_mint(_ctx())
+
+
+def test_mint_installs_admin_key_when_key_auth_fails():
+    """Fresh DEP host: key rejected -> install it with the password, then the token check
+    (now key-based and working) sees the token that login minted, so no second login."""
+    key_ok = iter([False, True])
+    with (
+        patch("orchestrator.workflow.ssh.forget_host_key"),
+        patch("orchestrator.workflow.ssh.wait_for_sshd"),
+        patch("orchestrator.workflow.ssh.key_auth_works", side_effect=lambda *_: next(key_ok)),
+        patch("orchestrator.workflow.ssh.install_admin_key") as install,
+        patch("orchestrator.workflow.ssh.secure_token_status", return_value="ENABLED for user admin"),
+        patch("orchestrator.workflow.ssh.password_login") as login,
+    ):
+        workflow.step_mint(_ctx())
+    install.assert_called_once()
+    login.assert_not_called()
+
+
+def test_mint_skips_key_install_when_key_auth_works():
+    with (
+        patch("orchestrator.workflow.ssh.forget_host_key"),
+        patch("orchestrator.workflow.ssh.wait_for_sshd"),
+        patch("orchestrator.workflow.ssh.key_auth_works", return_value=True),
+        patch("orchestrator.workflow.ssh.install_admin_key") as install,
+        patch("orchestrator.workflow.ssh.secure_token_status", return_value="ENABLED for user admin"),
+    ):
+        workflow.step_mint(_ctx())
+    install.assert_not_called()
+
+
+def test_mint_fails_clearly_when_key_still_rejected_after_install():
+    with (
+        patch("orchestrator.workflow.ssh.forget_host_key"),
+        patch("orchestrator.workflow.ssh.wait_for_sshd"),
+        patch("orchestrator.workflow.ssh.key_auth_works", return_value=False),
+        patch("orchestrator.workflow.ssh.install_admin_key"),
+    ):
+        with pytest.raises(ReprovisionError, match="key-based ssh still fails"):
             workflow.step_mint(_ctx())
 
 

@@ -1292,6 +1292,15 @@ def step_mint(ctx: HostContext) -> None:
     ssh.forget_host_key(ctx.fqdn)
     with ui.waiting("waiting for sshd (relops-ssh pkg lands during convergence)"):
         ssh.wait_for_sshd(ctx.fqdn)
+    # On a fresh DEP host the admin key never landed (relops_key_admin runs before
+    # /Users/admin exists), and every check below is key-based. Install it with the
+    # password first; that login also mints the token, so the status check then passes.
+    if not ssh.key_auth_works(ctx.fqdn):
+        ui.wire(f"expect: ssh admin@{ctx.hostname} (password login → install admin key into authorized_keys)")
+        ssh.install_admin_key(ctx.fqdn)
+        if not ssh.key_auth_works(ctx.fqdn):
+            raise ReprovisionError(f"{ctx.fqdn}: installed the admin key but key-based ssh still fails")
+        ui.ok("admin key installed")
     if "ENABLED" in ssh.secure_token_status(ctx.fqdn):
         ui.ok("admin already holds a SecureToken — skipping mint")
         return
