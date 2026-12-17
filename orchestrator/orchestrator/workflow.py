@@ -55,7 +55,46 @@ _PROD_POOLS_BY_ROLE = {
         "releng-hardware/gecko-t-osx-1500-m4",
     ),
     "gecko_t_osx_1400_r8": ("releng-hardware/gecko-t-osx-1400-r8",),
+    "gecko_1_b_osx_arm64": ("releng-hardware/gecko-1-b-osx-arm64",),
 }
+
+# Roles provisioned from the same M4 hardware but not by hostname convention: the
+# hostname maps every macmini-m4 to the tester role, so these are chosen with --role.
+# Builder roles turn on Duo for sshd during their first puppet run, which locks the
+# operator's admin key out from then on, so provision() follows them through
+# Taskcluster registration instead of over SSH. L3 builder roles are deliberately
+# absent: their vault carries release-trusted credentials (see SECURITY.md).
+BUILDER_ROLES = frozenset({"gecko_1_b_osx_arm64"})
+
+
+def is_builder_role(role: str) -> bool:
+    return role in BUILDER_ROLES
+
+
+def _validated_role(role: str) -> str:
+    if role not in _PROD_POOLS_BY_ROLE:
+        known = ", ".join(sorted(_PROD_POOLS_BY_ROLE))
+        raise ReprovisionError(f"unknown role {role!r} — known roles: {known}")
+    return role
+
+
+def bootstrap_group_for(role: str) -> int:
+    """The SimpleMDM bootstrap group whose membership provisions a host as `role`.
+
+    The tester role keeps the long-standing bootstrap_group_id; every other role must be
+    configured explicitly, because adding a host to the wrong bootstrap group provisions it
+    as the wrong role.
+    """
+    s = get_settings()
+    if role in s.bootstrap_group_ids_by_role:
+        return s.bootstrap_group_ids_by_role[role]
+    if role == "gecko_t_osx_1500_m4":
+        return s.bootstrap_group_id
+    raise ReprovisionError(
+        f"no bootstrap group configured for role {role!r} — set it in "
+        "REPROVISION_BOOTSTRAP_GROUP_IDS_BY_ROLE (JSON, e.g. '{\"%s\": 1234567}') or pass "
+        "--group-id" % role
+    )
 
 
 def candidate_pools(role: str) -> list[str]:
@@ -107,7 +146,7 @@ def resolve(hostname: str) -> HostContext:
     )
 
 
-def resolve_offline(hostname: str) -> HostContext:
+def resolve_offline(hostname: str, role: str = "") -> HostContext:
     """Build a HostContext from the hostname alone — no SimpleMDM, no Taskcluster.
 
     `resolve()` costs a SimpleMDM device lookup and up to two TC pool probes per host, which
@@ -115,12 +154,15 @@ def resolve_offline(hostname: str) -> HostContext:
     over SSH, and a readiness sweep across 55 hosts shouldn't need an MDM API key at all. The
     fields those steps would fill are left unset, so anything that requires them fails loudly
     rather than acting on a half-populated context.
+
+    `role` overrides the hostname convention (every macmini-m4 maps to the tester role), for
+    hosts going to a builder pool.
     """
     hostname = validate_short(hostname)
     return HostContext(
         hostname=hostname,
         fqdn=f"{hostname}.test.releng.mdc1.mozilla.com",
-        role=role_for_hostname(hostname),
+        role=_validated_role(role) if role else role_for_hostname(hostname),
         worker_pool_id="",  # unset on purpose: no pool-scoped call belongs on this path
         registered=False,
     )
@@ -350,8 +392,7 @@ def step_add_to_group(
     Idempotent: a host already in the group is reported and left alone, so re-running a batch after
     a partial failure costs nothing. Additive only — see add_device_to_assignment_group.
     """
-    s = get_settings()
-    gid = group_id or s.bootstrap_group_id
+    gid = group_id or bootstrap_group_for(ctx.role)
     ui.step(
         "ADD TO GROUP",
         f"SimpleMDM assignment group {gid} — this is what triggers the bootstrap",
@@ -1495,6 +1536,43 @@ def step_wait_for_sentinel(ctx: HostContext) -> None:
     ui.ok(f"bootstrap complete — {SENTINEL} present")
 
 
+def _wait_for_registration(ctx: HostContext, pools: list[str], budget: int) -> str | None:
+    """Poll Taskcluster until the worker shows up in one of `pools`; its pool, or None."""
+    s = get_settings()
+    deadline = time.monotonic() + budget
+    with ui.waiting("waiting for the worker to register with Taskcluster") as tick:
+        while time.monotonic() < deadline:
+            found = taskcluster.find_registered_pool(pools, ctx.worker_group, ctx.hostname)
+            if found:
+                return found
+            tick("not in a pool yet — worker-runner starts generic-worker after the bootstrap")
+            time.sleep(s.quarantine_on_register_poll_seconds)
+    return None
+
+
+def step_wait_for_builder_registration(ctx: HostContext) -> None:
+    """A builder's "bootstrap done" signal, read from Taskcluster rather than over SSH.
+
+    Builder roles turn on Duo during the first puppet run, after which the operator's admin
+    key is refused, so the sentinel and pkg checks that testers use can't be polled. The
+    bootstrap only starts generic-worker once the role has applied cleanly, so registration
+    means the bootstrap finished.
+    """
+    s = get_settings()
+    pools = candidate_pools(ctx.role)
+    ui.step("BOOTSTRAP", "builder role: follow it through Taskcluster (Duo blocks admin SSH)")
+    ui.wire(f"queue.getWorker {' | '.join(pools)} / {ctx.worker_group} / {ctx.hostname}  (poll)")
+    found = _wait_for_registration(ctx, pools, s.bootstrap_max_wait_seconds)
+    if not found:
+        raise TimeoutError(
+            f"{ctx.hostname} never registered in {' or '.join(pools)} within "
+            f"{s.bootstrap_max_wait_seconds}s — check /var/log/m4-bootstrap*.log on the host "
+            "(via the runner on m4-81, which Duo exempts)"
+        )
+    ctx.worker_pool_id = found
+    ui.ok(f"bootstrap complete — registered in {found}")
+
+
 def step_quarantine_on_register(
     ctx: HostContext, *, max_wait_seconds: int | None = None
 ) -> None:
@@ -1544,20 +1622,7 @@ def step_quarantine_on_register(
     )
     ui.info(f"watch budget {budget}s")
 
-    deadline = time.monotonic() + budget
-    found_pool: str | None = None
-    with ui.waiting("waiting for the worker to register with Taskcluster") as tick:
-        while time.monotonic() < deadline:
-            found_pool = taskcluster.find_registered_pool(
-                pools, ctx.worker_group, ctx.hostname
-            )
-            if found_pool:
-                break
-            tick(
-                "not in a pool yet — worker-runner starts generic-worker after the sentinel"
-            )
-            time.sleep(s.quarantine_on_register_poll_seconds)
-
+    found_pool = _wait_for_registration(ctx, pools, budget)
     if not found_pool:
         raise ReprovisionError(
             f"{ctx.hostname} never registered in {' or '.join(pools)} within {budget}s — the "
@@ -1647,6 +1712,7 @@ def provision(
     require_sip_disabled: bool = True,
     wait: bool = True,
     quarantine_on_register: bool = False,
+    role: str = "",
 ) -> None:
     """Bring a **fresh** DEP-enrolled host to prod. No EACS, no wipe — nothing here can erase.
 
@@ -1693,14 +1759,17 @@ def provision(
                 "checked up front so this fails now rather than after the bootstrap"
             )
 
-    ctx = resolve_offline(hostname)
+    ctx = resolve_offline(hostname, role)
+    builder = is_builder_role(ctx.role)
     started = time.monotonic()
     ui.banner(ctx.hostname, ctx.role, "fresh DEP host — no wipe")
 
     phases = ["PREFLIGHT", "MINT", "ESCROW BST"]
-    if wait:
+    if wait and builder:
+        phases += ["QUARANTINE ON REGISTER" if quarantine_on_register else "BOOTSTRAP"]
+    elif wait:
         phases += ["BOOTSTRAP PKG", "BOOTSTRAP", "SCREEN RECORDING"]
-    if quarantine_on_register:
+    if quarantine_on_register and not builder:
         phases.append("QUARANTINE ON REGISTER")
     ui.flow(phases)
 
@@ -1709,6 +1778,19 @@ def provision(
     )
     step_mint(ctx)  # mint SecureToken (must precede escrow_bst)
     step_escrow_bst(ctx)
+    if wait and builder:
+        # No SSH from here on (Duo). Registration is the done signal; with the flag, the same
+        # watch quarantines on sight, sized for the whole bootstrap rather than its last minute.
+        if quarantine_on_register:
+            step_quarantine_on_register(
+                ctx, max_wait_seconds=get_settings().bootstrap_max_wait_seconds
+            )
+        else:
+            step_wait_for_builder_registration(ctx)
+        ui.provisioned(
+            ctx.hostname, time.monotonic() - started, waited=True, quarantined=quarantine_on_register
+        )
+        return
     if wait:
         # Confirm the group move actually happened before committing to the hour-long sentinel
         # poll. Cheap, and turns "wrong SimpleMDM group" from a silent timeout into a named skip.

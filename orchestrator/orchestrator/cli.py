@@ -54,6 +54,14 @@ _QUARANTINE_ON_REGISTER_OPT = typer.Option(
 )
 
 
+_ROLE_OPT = typer.Option(
+    "",
+    "--role",
+    help="Puppet role, when it isn't the hostname default (every macmini-m4 maps to the "
+    "tester role). e.g. gecko_1_b_osx_arm64",
+)
+
+
 @_app.command()
 def provision(
     hostname: str = typer.Argument(..., help="Short hostname, e.g. macmini-m4-201"),
@@ -65,6 +73,7 @@ def provision(
         help="Stop after mint + BST escrow; don't block on the bootstrap sentinel.",
     ),
     quarantine_on_register: bool = _QUARANTINE_ON_REGISTER_OPT,
+    role: str = _ROLE_OPT,
 ) -> None:
     """Provision a FRESH DEP-enrolled host: preflight -> mint -> escrow BST -> bootstrap.
 
@@ -77,6 +86,7 @@ def provision(
         require_sip_disabled=not allow_sip_enabled,
         wait=not no_wait,
         quarantine_on_register=quarantine_on_register,
+        role=role,
     )
 
 
@@ -90,6 +100,7 @@ def quarantine_on_register(
         "watch at group-add needs ~30 min of budget — pass it explicitly rather than exporting "
         "REPROVISION_QUARANTINE_ON_REGISTER_MAX_WAIT_SECONDS.",
     ),
+    role: str = _ROLE_OPT,
 ) -> None:
     """Wait for a fresh worker to appear in Taskcluster, then quarantine it on sight.
 
@@ -101,7 +112,7 @@ def quarantine_on_register(
     goes live UNHELD, which is the exact failure this command exists to prevent.
     """
     workflow.step_quarantine_on_register(
-        workflow.resolve_offline(hostname), max_wait_seconds=max_wait_seconds or None
+        workflow.resolve_offline(hostname, role), max_wait_seconds=max_wait_seconds or None
     )
 
 
@@ -262,8 +273,9 @@ def add_to_group(
     group_id: int = typer.Option(
         0,
         "--group-id",
-        help="Assignment group to ADD to (default: settings.bootstrap_group_id).",
+        help="Assignment group to ADD to (default: the bootstrap group for the role).",
     ),
+    role: str = _ROLE_OPT,
     quarantine_on_register: bool = typer.Option(
         False,
         "--quarantine-on-register",
@@ -285,7 +297,7 @@ def add_to_group(
     ran provision. macmini-m4-242 failed 15 production tasks that way.
     """
     workflow.step_add_to_group(
-        workflow.resolve_offline(hostname),
+        workflow.resolve_offline(hostname, role),
         group_id=group_id or None,
         quarantine_on_register=quarantine_on_register,
     )
