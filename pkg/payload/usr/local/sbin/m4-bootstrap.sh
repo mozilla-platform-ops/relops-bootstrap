@@ -85,6 +85,15 @@ fi
 ROLE=$(/usr/bin/tr -d '[:space:]' < /etc/puppet_role)
 echo "puppet_role = $ROLE"
 
+# Builder roles (gecko_1_b_osx_arm64 etc.) have no Safari/TCC flow. They run
+# puppet straight from the driver, and are done when puppet's own run record says
+# the role applied cleanly. See is_builder_role in the driver too.
+case "$ROLE" in
+  *_b_osx_arm64) IS_BUILDER=1 ;;
+  *)             IS_BUILDER=0 ;;
+esac
+echo "builder role: $IS_BUILDER"
+
 #------------------------------------------------------------------------------
 # 3. Fetch vault.yaml via mTLS using the SCEP-issued keychain cert
 #------------------------------------------------------------------------------
@@ -196,6 +205,9 @@ fi
 # run-puppet.sh through `ssh root@localhost`. macOS 15's default
 # `PermitRootLogin without-password` allows key-auth, so no sshd_config edit needed.
 
+# Builders skip this: no TCC writes to route, and builder roles turn on Duo
+# for sshd during the first puppet run, which this loop would then depend on.
+if [ "$IS_BUILDER" = 0 ]; then
 SSH_DIR=/var/root/.ssh
 SSH_KEY=${SSH_DIR}/bootstrap_id_ed25519
 SSH_AUTH=${SSH_DIR}/authorized_keys
@@ -231,6 +243,7 @@ if ! /usr/bin/ssh -i "${SSH_KEY}" \
   exit 1
 fi
 echo "ssh root@localhost key setup OK"
+fi
 
 #------------------------------------------------------------------------------
 # 7. Install the reboot-survivable driver LaunchDaemon
@@ -252,8 +265,22 @@ SSH_KEY=/var/root/.ssh/bootstrap_id_ed25519
 SSH_AUTH=/var/root/.ssh/authorized_keys
 SSH_KEY_COMMENT=m4-bootstrap-sip-safari
 
+ROLE=$(/usr/bin/tr -d '[:space:]' < /etc/puppet_role 2>/dev/null)
+PUPPET_STATE=/opt/puppet_environments/last_run_metadata.json
+
+is_builder_role() {
+  case "$ROLE" in *_b_osx_arm64) return 0 ;; *) return 1 ;; esac
+}
+
 check_done() {
-  [ -f "${SAFARI_SEM}" ] && /usr/bin/grep -q '^1' "${SAFARI_SEM}" 2>/dev/null && [ -f "${TCC_SEM}" ]
+  if is_builder_role; then
+    # run-puppet.sh also exits 0 when vault.yaml is missing, so trust its run
+    # record instead: a clean apply of THIS role.
+    [ "$(/usr/bin/plutil -extract success raw -o - "${PUPPET_STATE}" 2>/dev/null)" = "true" ] \
+      && [ "$(/usr/bin/plutil -extract role raw -o - "${PUPPET_STATE}" 2>/dev/null)" = "${ROLE}" ]
+  else
+    [ -f "${SAFARI_SEM}" ] && /usr/bin/grep -q '^1' "${SAFARI_SEM}" 2>/dev/null && [ -f "${TCC_SEM}" ]
+  fi
 }
 
 # Wait for network — LaunchDaemon RunAtLoad can fire before DNS is up at boot.
@@ -268,6 +295,13 @@ done
 # actually take effect). The system-domain LaunchDaemon can't reach those grants
 # directly even via `launchctl asuser 0`.
 while ! check_done; do
+  if is_builder_role; then
+    echo "Invoking ${RUN_PUPPET} directly (builder role ${ROLE})"
+    "${RUN_PUPPET}" || echo "run-puppet.sh exited non-zero, retrying after 30s"
+    check_done && break
+    /bin/sleep 30
+    continue
+  fi
   echo "Invoking ${RUN_PUPPET} via ssh root@localhost (user-domain TCC attribution)"
   /usr/bin/ssh -i "${SSH_KEY}" \
       -o StrictHostKeyChecking=no \
