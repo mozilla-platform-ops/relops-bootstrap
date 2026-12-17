@@ -159,7 +159,29 @@ def wait_for_sshd(hostname: str, *, timeout: int = 900, port: int = 22, poll: in
     raise TimeoutError(f"sshd on {hostname}:{port} not reachable within {timeout}s")
 
 
-def password_login(hostname: str) -> None:
+_PASSWORD_LOGIN_EXPECT = r"""
+set timeout 45
+log_user 0
+set target [lindex $argv 0]
+set remote [lindex $argv 1]
+spawn ssh -F /dev/null \
+  -o PubkeyAuthentication=no \
+  -o PreferredAuthentications=keyboard-interactive,password \
+  -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/dev/null \
+  -o NumberOfPasswordPrompts=1 -o ConnectTimeout=20 \
+  $target $remote
+expect {
+  -re "(P|p)assword:" { send -- "$env(REPROVISION_EXPECT_PW)\r"; exp_continue }
+  -re "(denied|failed|Authentication)" { exit 2 }
+  timeout { exit 3 }
+  eof
+}
+catch wait result
+exit [lindex $result 3]
+"""
+
+
+def password_login(hostname: str, remote_command: str = "true") -> None:
     """
     Perform an *interactive* password SSH login to mint the first SecureToken.
 
@@ -170,46 +192,122 @@ def password_login(hostname: str) -> None:
 
     We drive it with `expect` (present on the operator's macOS) because sshpass is
     unreliable against macOS keyboard-interactive. The authentication itself mints
-    the token; the remote command (`true`) is irrelevant.
+    the token. `remote_command` defaults to `true`; install_admin_key() passes the
+    authorized_keys write, because on a fresh host this login is the only way in.
+
+    The password reaches expect through its environment and the target/command as
+    argv, never interpolated into the Tcl script, so no character in either can be
+    read as Tcl.
     """
     user = get_settings().ssh_admin_user
-    password = ssh_admin_password()
-    script = f"""
-set timeout 45
-log_user 0
-spawn ssh -F /dev/null \\
-  -o PubkeyAuthentication=no \\
-  -o PreferredAuthentications=keyboard-interactive,password \\
-  -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/dev/null \\
-  -o NumberOfPasswordPrompts=1 -o ConnectTimeout=20 \\
-  {user}@{hostname} true
-expect {{
-  -re "(P|p)assword:" {{ send -- "{password}\\r"; exp_continue }}
-  -re "(denied|failed|Authentication)" {{ exit 2 }}
-  timeout {{ exit 3 }}
-  eof
-}}
-"""
     cp = subprocess.run(
-        ["expect", "-"],
-        input=script.encode(),
+        # `-f -` reads the script from stdin; plain `-` would take the next arg as a script file.
+        ["expect", "-f", "-", "--", f"{user}@{hostname}", remote_command],
+        input=_PASSWORD_LOGIN_EXPECT.encode(),
         capture_output=True,
         timeout=get_settings().ssh_command_timeout_seconds,
         check=False,
+        env={**os.environ, "REPROVISION_EXPECT_PW": ssh_admin_password()},
     )
     if cp.returncode == 2:
         raise ReprovisionError(f"password login to {user}@{hostname} denied (wrong admin password?)")
     if cp.returncode == 3:
         raise ReprovisionError(f"password login to {user}@{hostname} timed out — on the VPN?")
-    # returncode 0 (or other) — the auth is what mattered; caller verifies the token.
+    if remote_command != "true" and cp.returncode != 0:
+        raise ReprovisionError(
+            f"password login to {user}@{hostname} worked but the remote command failed (exit {cp.returncode})"
+        )
+    # With the default `true`, the auth is what mattered; caller verifies the token.
+
+
+def admin_public_key() -> str | None:
+    """The public half of the admin key this tool logs in with, or None if none is configured.
+
+    Derived from the private key rather than stored separately, so it can't drift from it.
+    """
+    path = _admin_identity_file()
+    if not path:
+        return None
+    cp = subprocess.run(["ssh-keygen", "-y", "-f", path], capture_output=True, timeout=15, check=False)
+    if cp.returncode != 0:
+        raise ReprovisionError("couldn't derive the admin public key from the configured private key")
+    return cp.stdout.decode().strip()
+
+
+def key_auth_works(hostname: str) -> bool:
+    """True when admin@hostname accepts the tool's key (any failure, including transport, is False)."""
+    return run(hostname, "true", check=False).returncode == 0
+
+
+def install_admin_key(hostname: str) -> None:
+    """Put the tool's public key in admin's authorized_keys, logging in with the password.
+
+    Needed on every fresh DEP host: the relops_key_admin pkg installs during enrollment,
+    before /Users/admin exists, so it writes nothing, and its receipt stops MDM pushing it
+    again. Without the key the rest of the tool (all key-based ssh) can't reach the host.
+    Idempotent: the key is appended only if that exact line isn't there yet. Being a
+    password login, this also mints admin's first SecureToken.
+    """
+    pub = admin_public_key()
+    if not pub:
+        raise ReprovisionError("no admin SSH key configured, so there is no key to install")
+    q = shlex.quote(pub)
+    cmd = (
+        "umask 077 && mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys && "
+        f"(grep -qxF {q} ~/.ssh/authorized_keys || echo {q} >> ~/.ssh/authorized_keys) && "
+        "chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys"
+    )
+    password_login(hostname, cmd)
+
+
+_passwordless_sudo_cache: dict[str, bool] = {}
+
+
+def _passwordless_sudo(hostname: str) -> bool:
+    """Does admin have NOPASSWD sudo on hostname? Cached per host for the process.
+
+    Only a definite "a password is required" counts as no: anything else (transport failure,
+    an unexpected answer) keeps the plain `sudo` path, so the real error surfaces from the
+    command itself rather than from this probe.
+    """
+    if hostname in _passwordless_sudo_cache:
+        return _passwordless_sudo_cache[hostname]
+    cp = run(hostname, "sudo -n true", check=False)
+    rc = getattr(cp, "returncode", 0)
+    stderr = getattr(cp, "stderr", b"")
+    needs_pw = rc == 1 and isinstance(stderr, bytes) and b"a password is required" in stderr
+    if rc in (0, 1):
+        _passwordless_sudo_cache[hostname] = not needs_pw
+    return not needs_pw
+
+
+def sudo(hostname: str, command: str, *, check: bool = True, timeout: int | None = None):
+    """Run `command` as root on hostname, with or without passwordless sudo.
+
+    The Mozilla Sudoers pkg edits /etc/sudoers in place, so a macOS update restores the stock
+    file and drops admin's NOPASSWD rule, while the pkg receipt stops MDM reinstalling it
+    (m4-290/291 after 15.2→15.3, 2026-12-16). Without NOPASSWD, `sudo -n` fails and every
+    root read in the fresh-host path looked like a missing token or BST. Fall back to
+    `sudo -S` with the admin password on stdin, never in argv. With NOPASSWD the command is
+    sent exactly as before.
+    """
+    if _passwordless_sudo(hostname):
+        return run(hostname, f"sudo {command}", check=check, timeout=timeout)
+    return run(
+        hostname,
+        f"sudo -S -p '' /bin/sh -c {shlex.quote(command)}",
+        stdin=(ssh_admin_password() + "\n").encode(),
+        check=check,
+        timeout=timeout,
+    )
 
 
 def secure_token_status(hostname: str) -> str:
     """Return the admin SecureToken status word (e.g. 'ENABLED'/'DISABLED'), '' if unreachable."""
     user = get_settings().ssh_admin_user
-    cp = run(
+    cp = sudo(
         hostname,
-        f"sudo sysadminctl -secureTokenStatus {user} 2>&1 | sed 's/.*Secure token is //'",
+        f"sysadminctl -secureTokenStatus {user} 2>&1 | sed 's/.*Secure token is //'",
         check=False,
     )
     return cp.stdout.decode(errors="replace").strip()

@@ -273,7 +273,7 @@ def step_preflight(
     # somebody already half-provisioned by hand.
     token = ssh.secure_token_status(ctx.fqdn)
     ui.info(f"admin SecureToken: {token or 'unknown'} (mint will grant it if needed)")
-    cp = ssh.run(ctx.fqdn, "sudo profiles status -type bootstraptoken", check=False)
+    cp = ssh.sudo(ctx.fqdn, "profiles status -type bootstraptoken", check=False)
     escrowed = b"escrowed to server: YES" in cp.stdout
     ui.info(
         f"Bootstrap Token escrowed: {'YES' if escrowed else 'no — escrow step will fix'}"
@@ -891,9 +891,9 @@ def step_validate(
             )
 
     puppet_ok = (
-        ssh.run(
+        ssh.sudo(
             ctx.fqdn,
-            "sudo grep -o '\"success\": [a-z]*' /opt/puppet_environments/last_run_metadata.json "
+            "grep -o '\"success\": [a-z]*' /opt/puppet_environments/last_run_metadata.json "
             "2>/dev/null | head -1 | awk '{print $2}'",
             check=False,
         )
@@ -1047,17 +1047,17 @@ def step_os_update(ctx: HostContext, *, expected_os: str = "") -> None:
     ui.wire(
         f"ssh admin@{ctx.hostname} sudo nohup {OS_UPGRADE_REMOTE} (detached; log /var/log/macos-upgrade.log)"
     )
-    ssh.run(
+    ssh.sudo(
         ctx.fqdn,
-        f"sudo /usr/bin/nohup {OS_UPGRADE_REMOTE} >/dev/null 2>&1 & echo launched",
+        f"/usr/bin/nohup {OS_UPGRADE_REMOTE} </dev/null >/dev/null 2>&1 & echo launched",
         check=False,
     )
 
     # Confirm it actually started rather than dying on a precondition — the script's own guards
     # (placeholder credential, no SecureToken, low disk) all fail within a second or two.
     time.sleep(5)
-    cp = ssh.run(
-        ctx.fqdn, "sudo tail -5 /var/log/macos-upgrade.log 2>/dev/null", check=False
+    cp = ssh.sudo(
+        ctx.fqdn, "tail -5 /var/log/macos-upgrade.log 2>/dev/null", check=False
     )
     tail = cp.stdout.decode(errors="replace").strip()
     if "[ERROR]" in tail:
@@ -1133,7 +1133,7 @@ def step_wipe(ctx: HostContext) -> None:
     # (DoNotObliterate) or full-obliterates into a long headless macOS reinstall. Refuse to
     # wipe a box that can't EACS — verify BST over ssh first (operator key, no password).
     ui.wire(f"ssh admin@{ctx.hostname} sudo profiles status -type bootstraptoken")
-    bst = ssh.run(ctx.fqdn, "sudo profiles status -type bootstraptoken", check=False)
+    bst = ssh.sudo(ctx.fqdn, "profiles status -type bootstraptoken", check=False)
     # Distinguish "couldn't verify over ssh" from "genuinely not escrowed" — otherwise an
     # ssh failure (VPN down, first-connection host key, missing operator key) masquerades as
     # a missing Bootstrap Token and sends the operator down the wrong path.
@@ -1292,6 +1292,15 @@ def step_mint(ctx: HostContext) -> None:
     ssh.forget_host_key(ctx.fqdn)
     with ui.waiting("waiting for sshd (relops-ssh pkg lands during convergence)"):
         ssh.wait_for_sshd(ctx.fqdn)
+    # On a fresh DEP host the admin key never landed (relops_key_admin runs before
+    # /Users/admin exists), and every check below is key-based. Install it with the
+    # password first; that login also mints the token, so the status check then passes.
+    if not ssh.key_auth_works(ctx.fqdn):
+        ui.wire(f"expect: ssh admin@{ctx.hostname} (password login → install admin key into authorized_keys)")
+        ssh.install_admin_key(ctx.fqdn)
+        if not ssh.key_auth_works(ctx.fqdn):
+            raise ReprovisionError(f"{ctx.fqdn}: installed the admin key but key-based ssh still fails")
+        ui.ok("admin key installed")
     if "ENABLED" in ssh.secure_token_status(ctx.fqdn):
         ui.ok("admin already holds a SecureToken — skipping mint")
         return
@@ -1329,17 +1338,17 @@ def step_escrow_bst(ctx: HostContext) -> None:
         f"ssh admin@{ctx.hostname} sudo profiles install -type bootstraptoken -user {s.ssh_admin_user} -password ••••••"
     )
     install_cmd = (
-        f"sudo profiles install -type bootstraptoken "
+        f"profiles install -type bootstraptoken "
         f"-user {s.ssh_admin_user} -password {shlex.quote(ssh_admin_password())}"
     )
     try:
-        ssh.run(ctx.fqdn, install_cmd)
+        ssh.sudo(ctx.fqdn, install_cmd)
     except ReprovisionError as e:
         # ssh.run already scrubs the command (which embeds the password); add a mint hint.
         raise ReprovisionError(
             f"{e}\n    (has admin minted a SecureToken? run `reprovision mint` first)"
         ) from None
-    cp = ssh.run(ctx.fqdn, "sudo profiles status -type bootstraptoken")
+    cp = ssh.sudo(ctx.fqdn, "profiles status -type bootstraptoken")
     if b"escrowed to server: YES" not in cp.stdout:
         raise ReprovisionError(f"BST escrow check failed:\n{cp.stdout.decode()}")
     ui.ok("Bootstrap Token escrowed to server")
