@@ -52,6 +52,9 @@ cat > /tmp/scep-x509-template.base.json <<'TMPL'
 TMPL
 
 sudo chown step:step /tmp/_scep_challenge /tmp/scep-x509-template.base.json
+for f in /tmp/_scep_challenge_scep-*; do
+  [ -e "$f" ] && sudo chown step:step "$f" && sudo chmod 0400 "$f"
+done
 if [ -r "$JWK_PW_FILE" ]; then
   sudo chown step:step "$JWK_PW_FILE"
   sudo chmod 0400 "$JWK_PW_FILE"
@@ -157,6 +160,17 @@ declare -A SCEP_ROLES=(
   ["scep-gecko-t-linux-2404-talos-wayland"]="gecko_t_linux_2404_talos_wayland"
   ["scep-gecko-t-linux-netperf"]="gecko_t_linux_netperf"
   ["scep-gecko-t-linux-2404-netperf"]="gecko_t_linux_2404_netperf"
+  # macOS Apple Silicon L1 build. Has its OWN challenge (see SCEP_OWN_CHALLENGE): its vault
+  # carries builder credentials and the fleet Duo keys, so the tester challenge, which sits
+  # on every tester host's SCEP profile, must not be able to mint this role.
+  ["scep-gecko-1-b-osx-arm64"]="gecko_1_b_osx_arm64"
+)
+
+# Provisioners that must not share the tester challenge. The caller SCPs each one's challenge
+# to /tmp/_scep_challenge_<name> (from Secret Manager step-ca-scep-challenge-<role with - for _>);
+# a missing file skips that provisioner rather than falling back to the shared challenge.
+declare -A SCEP_OWN_CHALLENGE=(
+  ["scep-gecko-1-b-osx-arm64"]=1
 )
 
 for name in "${!SCEP_ROLES[@]}"; do
@@ -168,16 +182,24 @@ for name in "${!SCEP_ROLES[@]}"; do
     echo "${name} provisioner already configured, skipping add" >&2
     continue
   fi
+  challenge="$CHALLENGE"
+  if [ -n "${SCEP_OWN_CHALLENGE[$name]:-}" ]; then
+    if [ ! -r "/tmp/_scep_challenge_${name}" ]; then
+      echo "SKIP ${name}: /tmp/_scep_challenge_${name} missing (it never uses the shared challenge)" >&2
+      continue
+    fi
+    challenge=$(cat "/tmp/_scep_challenge_${name}")
+  fi
   echo "=== adding ${name} SCEP provisioner (role ${role}) ===" >&2
   tmpl="/tmp/scep-x509-template-${name}.json"
   sed "s/__SPIFFE_ROLE__/${role}/" /tmp/scep-x509-template.base.json > "$tmpl"
   step ca provisioner add "${name}" \
     --type=SCEP \
     --force-cn \
-    --challenge="$CHALLENGE" \
+    --challenge="$challenge" \
     --x509-template="$tmpl" \
-    --scep-decrypter-certificate="$DECRYPTER_CRT" \
-    --scep-decrypter-key="$DECRYPTER_KEY" \
+    --scep-decrypter-certificate-file="$DECRYPTER_CRT" \
+    --scep-decrypter-key-file="$DECRYPTER_KEY" \
     --admin-provisioner=admin@mozilla.com \
     --admin-password-file="$STEPPATH/secrets/provisioner-password" \
     --ca-url=https://step-ca.relops.mozilla:443 \
@@ -288,4 +310,4 @@ sudo cat /home/step/.step/certs/root_ca.crt
 # sudo, because the JWK password and the SCEP challenge are chown'd to step above
 # and /tmp is sticky: an unprivileged `rm` cannot remove them and leaves a live
 # credential on the CA VM (hit while applying this by hand, 2026-07-27).
-sudo rm -f /tmp/_scep_challenge /tmp/scep-x509-template.base.json "$JWK_PW_FILE"
+sudo rm -f /tmp/_scep_challenge /tmp/_scep_challenge_scep-* /tmp/scep-x509-template.base.json "$JWK_PW_FILE"
