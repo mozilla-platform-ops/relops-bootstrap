@@ -353,6 +353,14 @@ if [ -f "${SSH_AUTH}" ]; then
   [ -s "${SSH_AUTH}" ] || /bin/rm -f "${SSH_AUTH}"
 fi
 
+# Builders: puppet installs the worker-runner LaunchDaemon but nothing loads it
+# until the next boot, so generic-worker never starts. Reboot once. shutdown runs
+# on its own, so the bootout below doesn't cancel it.
+if is_builder_role; then
+  echo "Builder role: rebooting in 1 minute to start worker-runner."
+  /sbin/shutdown -r +1 || echo "WARNING: shutdown -r failed; reboot by hand to start worker-runner."
+fi
+
 # Remove plist + driver BEFORE bootout — bootout-self terminates the script.
 /bin/rm -f /Library/LaunchDaemons/com.mozilla.m4-bootstrap.plist
 /bin/rm -f /usr/local/sbin/m4-bootstrap-driver.sh
