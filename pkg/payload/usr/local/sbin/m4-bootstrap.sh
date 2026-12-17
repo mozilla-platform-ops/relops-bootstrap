@@ -85,9 +85,9 @@ fi
 ROLE=$(/usr/bin/tr -d '[:space:]' < /etc/puppet_role)
 echo "puppet_role = $ROLE"
 
-# Builder roles (gecko_1_b_osx_arm64 etc.) have no Safari/TCC flow. They run
-# puppet straight from the driver, and are done when puppet's own run record says
-# the role applied cleanly. See is_builder_role in the driver too.
+# Builder roles (gecko_1_b_osx_arm64 etc.) have no Safari/TCC flow. They are done
+# when puppet's own run record says the role applied cleanly. See is_builder_role
+# in the driver too.
 case "$ROLE" in
   *_b_osx_arm64) IS_BUILDER=1 ;;
   *)             IS_BUILDER=0 ;;
@@ -205,9 +205,9 @@ fi
 # run-puppet.sh through `ssh root@localhost`. macOS 15's default
 # `PermitRootLogin without-password` allows key-auth, so no sshd_config edit needed.
 
-# Builders skip this: no TCC writes to route, and builder roles turn on Duo
-# for sshd during the first puppet run, which this loop would then depend on.
-if [ "$IS_BUILDER" = 0 ]; then
+# Builders need it too: with SIP on, their first run writes /etc/pam.d/sshd (Duo),
+# which the system domain can't. That same run turns on Duo for sshd, so later
+# ssh logins fail and the driver falls back to running puppet directly.
 SSH_DIR=/var/root/.ssh
 SSH_KEY=${SSH_DIR}/bootstrap_id_ed25519
 SSH_AUTH=${SSH_DIR}/authorized_keys
@@ -239,10 +239,14 @@ if ! /usr/bin/ssh -i "${SSH_KEY}" \
     -o LogLevel=ERROR \
     -o ConnectTimeout=10 \
     root@localhost true; then
-  echo "ERROR: ssh root@localhost failed after key setup. Aborting."
-  exit 1
-fi
-echo "ssh root@localhost key setup OK"
+  if [ "$IS_BUILDER" = 1 ]; then
+    echo "ssh root@localhost failed (Duo already on?) — driver will run puppet directly."
+  else
+    echo "ERROR: ssh root@localhost failed after key setup. Aborting."
+    exit 1
+  fi
+else
+  echo "ssh root@localhost key setup OK"
 fi
 
 #------------------------------------------------------------------------------
@@ -296,8 +300,24 @@ done
 # directly even via `launchctl asuser 0`.
 while ! check_done; do
   if is_builder_role; then
-    echo "Invoking ${RUN_PUPPET} directly (builder role ${ROLE})"
-    "${RUN_PUPPET}" || echo "run-puppet.sh exited non-zero, retrying after 30s"
+    # First run goes through ssh like the testers: it writes /etc/pam.d/sshd.
+    # It also turns on Duo for sshd, so once ssh can't log in (255) run directly;
+    # the protected file is already in place by then.
+    echo "Invoking ${RUN_PUPPET} via ssh root@localhost (builder role ${ROLE})"
+    /usr/bin/ssh -i "${SSH_KEY}" \
+        -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null \
+        -o BatchMode=yes \
+        -o LogLevel=ERROR \
+        -o ConnectTimeout=15 \
+        root@localhost "${RUN_PUPPET}"
+    rc=$?
+    if [ "$rc" = 255 ]; then
+      echo "ssh root@localhost unavailable, invoking ${RUN_PUPPET} directly"
+      "${RUN_PUPPET}" || echo "run-puppet.sh exited non-zero, retrying after 30s"
+    elif [ "$rc" != 0 ]; then
+      echo "ssh run-puppet.sh exited $rc, retrying after 30s"
+    fi
     check_done && break
     /bin/sleep 30
     continue
